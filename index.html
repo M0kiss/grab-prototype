@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>抓取机</title>
+<style>
+  body{margin:0;background:#0a0e13;display:flex;justify-content:center;align-items:center;min-height:100vh}
+  #out{position:fixed;left:8px;bottom:8px;margin:0;padding:8px;
+     background:#0009;color:#8fd6a0;font:12px monospace;white-space:pre;
+     display:none;}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<pre id="out"></pre>
+<script>
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+
+// ===== 1. 设计稿：所有坐标都活在这套空间里 =====
+const W = 900, H = 560;
+const ZONE_X0 = 40, ZONE_W = 820 / 3, ZONE_Y = 380, ZONE_H = 110;
+
+// ===== 1.5 堆位表：一处定义，处处引用 =====
+const ZONES = [
+  { name: "碎矿", color: "#8a9aa8", base: 0.34, step: 0.12, value: 22, speed: 2.5},
+  { name: "银锭", color: "#c0c8d0", base: 0.24, step: 0.05, value: 31, speed: 1.5},
+  { name: "金条", color: "#e0b64a", base: 0.05, step: 0.02, value: 73, speed: 0.8},
+];
+
+const COST = 4;
+const EXTRACT_FRAMES = 90;    // 拉闸读条：90 帧 ≈ 1.5 秒
+const DISCARD_FEE = 0.05;     // 丢包的保险费：5%
+let extractLeft = 0;          // 读条剩余帧数
+let showOut = false;    // 数值表是否显示
+let outReady = false;   // 数值表是否已经算过
+
+const BTN_W = 200, BTN_H = 48, BTN_Y = 175;
+const BTN1_X = W / 2 - BTN_W - 10;   // 左：拉闸
+const BTN2_X = W / 2 + 10;           // 右：丢包
+
+function inRect(x, y, rx, ry, rw, rh) {
+  return x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
+}
+
+function hudRow(label, value, y, valueColor, valueSize) {
+  ctx.textAlign = "right";
+
+  ctx.font = "14px monospace";          // 标签列：一律 14px，一律右边缘 W-100
+  ctx.fillStyle = "#4f6677";
+  ctx.fillText(label, W - 100, y);
+
+  ctx.font = (valueSize || 16) + "px monospace";   // 数值列：右边缘 W-48
+  ctx.fillStyle = valueColor;
+  ctx.fillText(value, W - 48, y);
+}
+
+// ===== 变量 =====
+let pity = [0, 0, 0];      // 每堆各自连续空手次数
+let held = null;      // 爪子里抓着的东西：null 表示空爪
+let lastResult = "点一下开始";   // 上一次结果，显示在顶部
+let coins = 100;              // 初始资金
+let bag = 0;                  // 本局背在身上的战利品，撤离才落袋
+let raids = 0;                 // 本局暴露度 = 已抓次数
+
+
+
+// ===== 2. 状态 =====
+let clawX = 450;
+let targetX = 450;
+let clawY = 70;
+let phase = "idle";        // idle 空闲 / down 正在下落
+
+// ===== 3. 自适应：设计稿 → 屏幕 =====
+function fit() {
+  const dpr = window.devicePixelRatio || 1;              // Retina 屏是 2
+  const s = Math.min((innerWidth - 48) / W, (innerHeight - 48) / H);
+  cv.style.width  = W * s + "px";                        // 页面上占多大
+  cv.style.height = H * s + "px";
+  cv.width  = Math.round(W * s * dpr);                   // 内部有多少像素
+  cv.height = Math.round(H * s * dpr);
+  ctx.setTransform(s * dpr, 0, 0, s * dpr, 0, 0);         // ← 关键：之后坐标自动乘
+}
+
+// ===== 4. 画一帧 =====
+function draw() {
+  ctx.clearRect(0, 0, W, H);                             // 先擦干净
+  ctx.fillStyle = "#070b0f";
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.strokeStyle = "#1e2c38"; ctx.lineWidth = 2;
+  ctx.strokeRect(30, 30, W - 60, H - 90);                // 舱体
+
+  ctx.fillStyle = "#16222d";
+  ctx.fillRect(40, 40, W - 80, 22);                      // 导轨
+
+  for (let i = 0; i < 3; i++) {                          // 三个堆位
+    const x = ZONE_X0 + i * ZONE_W;
+    ctx.strokeStyle = "#1b2833";
+    ctx.strokeRect(x, ZONE_Y, ZONE_W, ZONE_H);
+
+    ctx.fillStyle = "#54697a";
+    ctx.font = "15px sans-serif";
+    ctx.textAlign = "center";
+
+    ctx.fillText(ZONES[i].name, x + ZONE_W / 2, ZONE_Y + 48);
+
+    ctx.fillStyle = "#3f5566";
+    ctx.font = "13px monospace";
+    ctx.fillText((currentP(i) * 100).toFixed(0) + "%   值 " + ZONES[i].value, x + ZONE_W / 2, ZONE_Y + 74);
+
+  }
+
+  // ===== HUD：两列对齐 =====
+  hudRow("币",   coins, 56,  "#d8e6f0", 20);
+  hudRow("背包", bag,   84,  bag > 0 ? "#e0b64a" : "#5a7182");
+  hudRow("暴露", raids, 110, "#5a7182");
+  hudRow("风险", Math.round(riskOf(raids) * 100) + "%", 136,
+         riskOf(raids) > 0.4 ? "#e05a5a" : "#5a7182");
+
+
+
+  ctx.strokeStyle = "#9fb3c4";                           // 爪子
+  ctx.beginPath();
+  ctx.moveTo(clawX, 62); ctx.lineTo(clawX, clawY);
+  ctx.stroke();
+  ctx.strokeRect(clawX - 22, clawY, 44, 30);
+  ctx.beginPath();
+  ctx.moveTo(clawX - 22, clawY + 30); ctx.lineTo(clawX - 7, clawY + 42);
+  ctx.moveTo(clawX + 22, clawY + 30); ctx.lineTo(clawX + 7, clawY + 42);
+  ctx.stroke();
+
+  //抓取结果
+  if (held != null) {                                  // 只有非空才画
+  ctx.fillStyle = ZONES[held.zi].color;
+  ctx.fillRect(clawX - 16, clawY + 26, 32, 22);   // 挂在爪头下方
+  }
+
+  // 字体
+  ctx.font = "15px monospace";
+  ctx.fillStyle = lastResult.indexOf("截击") >= 0 ? "#e05a5a" : "#6b8394";
+  ctx.textAlign = "center";
+  ctx.fillText(lastResult, W / 2, 130);        // 中间偏上显示结果
+  drawButtons();
+
+  // 撤离进度条
+  if (phase === "extract") {
+  const p = riskOf(raids + 1);
+  const bw = 260, bx = (W - bw) / 2, by = 200;
+
+  ctx.fillStyle = "#1a2230";
+  ctx.fillRect(bx, by, bw, 12);
+  ctx.fillStyle = p > 0.4 ? "#e05a5a" : "#e0b64a";
+  ctx.fillRect(bx, by, bw * Math.max(0, Math.min(1, 1 - extractLeft / EXTRACT_FRAMES)), 12);
+
+  ctx.textAlign = "center";
+  ctx.font = "16px monospace";
+  ctx.fillStyle = p > 0.4 ? "#e05a5a" : "#6b8394";
+  ctx.fillText("撤离中…背包 " + bag + " · 被截 " + Math.round(p * 100) + "%", W / 2, by + 40);
+  }
+
+  // 底部按键提示条
+  ctx.fillStyle = "#111a22";
+  ctx.fillRect(30, 505, W - 60, 28);
+  ctx.fillStyle = "#5a7182";
+  ctx.font = "13px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("单击堆位 = 抓取   ·   空格 = 拉闸撤离（读条 1.5 秒）   ·   D = 丢包撤离   ·   R = 重开   ·   T = 数值表", W / 2, 524);
+}
+
+
+// ===== 4.5 绘制按钮 =====
+function drawButtons() {
+  if (!(bag > 0 && phase === "idle")) return;   // 背包空的时候没有撤离这回事
+
+  const p = riskOf(raids + 1);
+  const hot = p > 0.4;                          // 风险过半，拉闸按钮变红
+
+  // ── 拉闸：赌
+  ctx.fillStyle = hot ? "#2a1418" : "#141d26";
+  ctx.fillRect(BTN1_X, BTN_Y, BTN_W, BTN_H);
+  ctx.strokeStyle = hot ? "#e05a5a" : "#3d5666";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(BTN1_X, BTN_Y, BTN_W, BTN_H);
+
+  ctx.textAlign = "center";
+  ctx.fillStyle = hot ? "#e05a5a" : "#9fb3c4";
+  ctx.font = "15px sans-serif";
+  ctx.fillText("拉闸撤离", BTN1_X + BTN_W / 2, BTN_Y + 21);
+  ctx.fillStyle = "#4f6677";
+  ctx.font = "11px monospace";
+  ctx.fillText("空格 · 被截 " + Math.round(p * 100) + "%", BTN1_X + BTN_W / 2, BTN_Y + 38);
+
+  // ── 丢包：保底
+  ctx.fillStyle = "#141d26";
+  ctx.fillRect(BTN2_X, BTN_Y, BTN_W, BTN_H);
+  ctx.strokeStyle = "#3d5666";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(BTN2_X, BTN_Y, BTN_W, BTN_H);
+
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#9fb3c4";
+  ctx.font = "15px sans-serif";
+  ctx.fillText("丢包撤离", BTN2_X + BTN_W / 2, BTN_Y + 21);
+  ctx.fillStyle = "#4f6677";
+  ctx.font = "11px monospace";
+  ctx.fillText("D · 折价 " + Math.round((p + DISCARD_FEE) * 100) + "%", BTN2_X + BTN_W / 2, BTN_Y + 38);
+}
+
+
+// ===== 5. 帧循环 =====
+function loop() {
+  if (phase === "down") {
+    clawY += 4;
+    if (clawY >= ZONE_Y - 20) {
+      clawY = ZONE_Y - 20;                    // 吸附到底
+
+      const zi = zoneIndex(clawX);            // 落在哪一堆
+      const ok = tryGrab(zi);                 // ← 抽一次，只在这一帧
+      held = ok ? { zi } : null;              // 带不带货
+
+      lastResult = ok
+        ? "抓到 " + ZONES[zi].name
+        : "抓空（保底 " + pity[zi] + " 层）";
+
+      phase = "up";                           // 转状态，down 分支从此不再进
+    }
+  } 
+  else if (phase === "move") {
+    clawX += (targetX - clawX) * 0.1;
+    if (Math.abs(targetX - clawX) < 1) {
+        clawX = targetX;
+        clawY = 70;
+        phase = "down";
+    }
+  }
+  else if (phase === "up") {
+    clawY -= held !== null ? ZONES[held.zi].speed : 3;
+
+    if (clawY <= 70) {
+      clawY = 70;
+      if (held !== null) bag += ZONES[held.zi].value;
+      held = null;                            // 到顶放下，空爪
+          raids++;
+      if (Math.random() < riskOf(raids)) {
+        bag = 0;
+        raids = 0;
+        lastResult = "被截击，背包被抢空";
+      }
+      phase = "idle";
+    }
+  }
+  else if (phase === "extract") {
+    extractLeft--;
+
+    // 读条过半，抽一次截击
+    if (extractLeft === EXTRACT_FRAMES / 2) {
+      if (Math.random() < riskOf(raids + 1)) {
+        bag = 0; raids = 0;
+        lastResult = "撤离途中被截击！背包全丢";
+        phase = "idle";                           // 失败，退回待机
+      } else {
+        lastResult = "还剩一半…";
+      }
+    }
+
+    // 二次检查：上一步可能已经把 phase 改成 idle 了
+    if (phase === "extract" && extractLeft <= 0) {
+      coins += bag;
+      lastResult = "撤离成功 +" + bag + " 币";
+      bag = 0; raids = 0;
+      phase = "idle";
+    }
+}
+
+  draw();
+  requestAnimationFrame(loop);
+}
+
+
+// ===== 判定函数：只做一个决定 =====
+function zoneIndex(cx) {
+  return Math.floor((cx - ZONE_X0) / ZONE_W);   // 450 → 1（中间那堆）
+}
+
+function pOf(zi, arr) {                        // 纯函数：概率只由参数决定
+  return Math.min(0.92, ZONES[zi].base + arr[zi] * ZONES[zi].step);
+}
+
+function currentP(zi) {                        // 包装：游戏里用全局 pity
+  return pOf(zi, pity);
+}
+
+function riskOf(n) {           // 暴露度 → 被抓概率
+  return Math.min(0.75, 0.08 * Math.sqrt(n));
+}
+
+function startExtract() {
+  if (bag <= 0 || phase !== "idle") return;
+  phase = "extract";
+  extractLeft = EXTRACT_FRAMES;
+  lastResult = "拉闸中…别被搜到";
+}
+
+function startDiscard() {
+  if (bag <= 0 || phase !== "idle") return;
+  const p = riskOf(raids + 1);
+  const keep = Math.max(0, Math.floor(bag * (1 - p - DISCARD_FEE)));
+  coins += keep;
+  lastResult = "丢包撤离：折价 " + Math.round((p + DISCARD_FEE) * 100) +
+               "%，带出 " + keep + " 币";
+  bag = 0;
+  raids = 0;
+}
+
+function tryGrab(zi) {
+  if (Math.random() < currentP(zi)) {
+    pity[zi] = 0;
+    return true;
+  }
+  pity[zi]++;
+  return false;
+}
+
+
+
+// ===== 6. 点击：掉一次 =====
+cv.addEventListener("click", (e) => {
+  const rect = cv.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / rect.width * W;
+  const y = (e.clientY - rect.top) / rect.height * H;   // ← 新增
+
+  // 第一步：点在撤离按钮上吗？
+  if (bag > 0 && phase === "idle") {
+    if (inRect(x, y, BTN1_X, BTN_Y, BTN_W, BTN_H)) { startExtract(); return; }
+    if (inRect(x, y, BTN2_X, BTN_Y, BTN_W, BTN_H)) { startDiscard(); return; }
+  }
+
+  // 第二步：否则当成点堆位，抓一次
+  if (phase === "idle") {
+    if (coins < COST) { lastResult = "币不够了（按 R 重开）"; return; }
+    coins -= COST;
+
+    let zi = zoneIndex(x);
+    zi = Math.max(0, Math.min(2, zi));
+
+    targetX = ZONE_X0 + (zi + 0.5) * ZONE_W;
+    phase = "move";
+  }
+});
+
+
+window.addEventListener("keydown", (e) => {
+  if (e.key.toLowerCase() === "r" && phase === "idle") {
+    coins = 100;
+    pity = [0, 0, 0];
+    held = null;
+    bag = 0; 
+    raids = 0;
+    lastResult = "已重开";
+  }
+
+    if (e.code === "Space") {
+    e.preventDefault();          // 防止空格把页面滚下去
+    startExtract();
+  }
+
+  if (e.code === "KeyD") {
+    startDiscard();
+  }
+
+  if (e.key.toLowerCase() === "t") {
+      if (!outReady) { report(); reportRaid(); outReady = true; }   // 第一次按才算，首屏不用等
+    showOut = !showOut;
+    OUT.style.display = showOut ? "block" : "none";
+  }
+});
+
+
+window.addEventListener("resize", fit);
+fit();
+requestAnimationFrame(loop);
+
+
+// ===== 7. 模拟器 =====
+function simulate(strategy, n) {
+  const p = [0, 0, 0];
+  let grabs = 0, hits = 0;
+  let sumNet = 0, sumNetSq = 0;          // 在循环外面，全程累加
+  let miss = 0, maxMiss = 0;
+
+  for (let t = 0; t < n; t++) {
+    let zi = 0;
+    if (strategy === "mid")   zi = 1;
+    if (strategy === "right") zi = 2;
+    if (strategy === "greedy") {
+      let best = -1;
+      for (let i = 0; i < 3; i++) {
+        const ev = pOf(i, p) * ZONES[i].value;
+        if (ev > best) { best = ev; zi = i; }
+      }
+    }
+
+    grabs++;
+    const hit = Math.random() < pOf(zi, p);
+
+    if (hit) {
+      p[zi] = 0;
+      hits++;
+      miss = 0;
+    } else {
+      p[zi]++;
+      miss++;
+      if (miss > maxMiss) maxMiss = miss;
+    }
+
+    const net = (hit ? ZONES[zi].value : 0) - COST;
+    sumNet += net;
+    sumNetSq += net * net;
+  }
+
+  const mean = sumNet / grabs;
+  const sd = Math.sqrt(Math.max(0, sumNetSq / grabs - mean * mean));
+  return { grabs, hits, mean, sd, maxMiss };
+}
+
+const OUT = document.getElementById("out");
+
+function report() {
+  const N = 100000;
+  const names = { left: "只抓碎矿", mid: "只抓银锭", right: "只抓金条", greedy: "每次EV最高" };
+  const lines = [];
+
+  for (const k in names) {
+    const r = simulate(k, N);
+    lines.push(
+      names[k].padEnd(10) +
+      " 命中 " + (r.hits / r.grabs * 100).toFixed(1) + "%" +
+      " | 每抓净 " + r.mean.toFixed(2) +
+      " | 波动 " + r.sd.toFixed(1) +
+      " | 最长连空 " + r.maxMiss
+    );
+  }
+  OUT.textContent = lines.join("\n");
+}
+
+// ===== 8. 整局模拟：抓 n 次就撤，两种撤离各跑一遍 =====
+function raidingPolicy(policy, targetGrabs, nTrials) {
+  const p = [0, 0, 0];                 // 保底跨局持续，跟游戏一致
+  let sumNet = 0, deadCount = 0;
+
+  for (let t = 0; t < nTrials; t++) {
+    let spent = 0, bag = 0, dead = false;
+
+    // —— 抓取阶段
+    for (let k = 1; k <= targetGrabs; k++) {
+      let zi = 0, best = -1;
+      for (let i = 0; i < 3; i++) {
+        const ev = pOf(i, p) * ZONES[i].value;
+        if (ev > best) { best = ev; zi = i; }
+      }
+
+      spent += COST;
+      if (Math.random() < pOf(zi, p)) { p[zi] = 0; bag += ZONES[zi].value; }
+      else { p[zi]++; }
+
+      if (Math.random() < riskOf(k)) { dead = true; bag = 0; break; }
+    }
+
+    // —— 撤离阶段
+    if (!dead && bag > 0) {
+      const pEx = riskOf(targetGrabs + 1);            // 撤离本身算一次暴露
+      if (policy === "discard") {
+        bag = Math.floor(bag * (1 - pEx - DISCARD_FEE));  // 折价兑现，100% 成功
+      } else if (Math.random() < pEx) {
+        dead = true; bag = 0;                            // 拉闸：赌输了
+      }
+    }
+
+    if (dead) deadCount++;
+    sumNet += bag - spent;
+  }
+
+  return { mean: sumNet / nTrials, dead: deadCount / nTrials };
+}
+
+function reportRaid() {
+  const N = 20000;
+  const rows = [];
+  let bestN = 1, bestV = -Infinity;
+
+  for (let n = 1; n <= 8; n++) {
+    const a = raidingPolicy("extract", n, N);
+    const b = raidingPolicy("discard", n, N);
+    rows.push({ n, a, b });
+    if (a.mean > bestV) { bestV = a.mean; bestN = n; }
+  }
+
+  const lines = ["【整局：抓 n 次就撤 · 每局期望】"];
+  for (const r of rows) {
+    lines.push(
+      "抓 " + r.n + " 次撤" + (r.n === bestN ? " ★" : "  ") +
+      " 拉闸 " + signed(r.a.mean) + "（全丢" + Math.round(r.a.dead * 100) + "%）" +
+      " 丢包 " + signed(r.b.mean) + "（全丢" + Math.round(r.b.dead * 100) + "%）"
+    );
+  }
+  lines.push("★ = 拉闸版最优撤离点：第 " + bestN + " 次");
+  OUT.textContent += "\n\n" + lines.join("\n");
+}
+
+function signed(v) {
+  return (v >= 0 ? "+" : "") + v.toFixed(2);
+}
+
+</script>
+</body>
+</html>
