@@ -3,7 +3,7 @@
 
 一个可玩的网页原型：用「抓取 → 暴露 → 撤离」的三层结构，把娃娃机式的抓取变成一次有风险决策的搜打撤体验。
 
-**在线试玩：** https://你的用户名.github.io/grab-prototype/
+**在线试玩：** https://M0kiss.github.io/grab-prototype/
 
 ## 玩法
 
